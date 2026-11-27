@@ -1,35 +1,15 @@
+"""Split phone-collector notes on '//' and guess a result code for each part by keyword counts.
+
+Usage:  python main_code input.xlsx [output.xlsx]
+Settings (optional) in .env next to this file: LEGACY_COLUMN_PREFIX (see .env.example).
+"""
+import os
+import sys
+
 import pandas as pd
 from tqdm import tqdm
 
-# Function to process the text and split by '//' delimiter
-def process_text(row_id, text):
-    result = []
-    with tqdm(total=len(text.split('//')) - 1, desc="Splitting text", leave=False) as pbar:
-        while '//' in text:
-            delimiter_index = text.find('//')
-            result.append((row_id, text[:delimiter_index].strip()))
-            text = text[delimiter_index + 2:].strip()
-            pbar.update(1)
-    if text:
-        result.append((row_id, text.strip()))
-    return result
-
-# Function to determine the true result based on keyword occurrences
-def determine_result(row, keyword_mapping):
-    keyword_counts = {code: 0 for code in keyword_mapping.keys()}
-    for code, keywords in tqdm(keyword_mapping.items(), desc="Counting keywords", leave=False):
-        for keyword in keywords:
-            keyword_counts[code] += row['oareport_info'].count(keyword)
-    max_count = max(keyword_counts.values())
-    codes_with_max_count = [code for code, count in keyword_counts.items() if count == max_count]
-    if len(codes_with_max_count) > 1:
-        return "Error"
-    elif max_count == 0:
-        return "None"
-    else:
-        return codes_with_max_count[0]
-
-# Keyword mapping from the provided image
+# Keyword mapping per result code
 keyword_mapping = {
     'AP': ['ไม่มี', 'ตัด', 'หมาย', 'เลข', 'เรียก', 'ระงับ', 'ติดต่อ', 'บริการ', 'ปิดเครื่อง'],
     'BK': ['ไม่', 'ชำระ', 'นัด', 'เลื่อน', 'ผิด', 'เงื่อนไข', 'จ่าย'],
@@ -43,45 +23,87 @@ keyword_mapping = {
     'PD': ['ส่ง', 'จ่าย', 'เข้า', 'แล้ว', 'ชำระ', 'บาท', 'เพิ่ม'],
     'PP': ['รับสาย', 'แจ้ง', 'วันที่', 'ยอด', 'ชำระ', 'เงิน', 'เหลือ', 'นัด', 'ได้'],
     'TDR': ['ผ่อน', 'งวด', 'ชำระ', 'ภายใน', 'แบ่ง', 'เริ่ม', 'วัน'],
-    'WN': ['ไม่ใช่', 'แจ้ง', 'รับสาย', 'ใช่', 'รู้จัก', 'ย้าย', 'ผิด']
+    'WN': ['ไม่ใช่', 'แจ้ง', 'รับสาย', 'ใช่', 'รู้จัก', 'ย้าย', 'ผิด'],
 }
-
-# Load the data
-file_path = r"excel_file_path"
-df = pd.read_excel(file_path)
-
-# Initialize a list to hold all the new rows
-new_rows = []
-
-# Process each row and collect the results
-for idx, row in tqdm(df.iterrows(), total=df.shape[0], desc="Processing rows"):
-    row_id = row['oareport_debtorsystemfromid']
-    note = str(row['oareport_info']).lower()
-    processed_texts = process_text(row_id, note)
-    for row_id, text in processed_texts:
-        new_rows.append({
-            'id': row['id'],
-            'oareport_debtorsystemfromid': row['oareport_debtorsystemfromid'],
-            'oareport_reportdate': row['oareport_reportdate'],
-            'oareport_resultcodefromid': row['oareport_resultcodefromid'],
-            'oareport_info': text,
-            'oareport_oafromid': row['oareport_oafromid']
-        })
-
-# Create a new DataFrame from the new rows
-new_df = pd.DataFrame(new_rows)
-
-new_df['oareport_resultcodefromid'] = new_df['oareport_resultcodefromid'].fillna('NA')
+REQUIRED = ['id', 'oareport_debtorsystemfromid', 'oareport_reportdate', 'oareport_resultcodefromid', 'oareport_info', 'oareport_oafromid']
 
 
-# Apply the function to determine the TrueResult for each row
-new_df['AutoResult'] = new_df.apply(determine_result, axis=1, keyword_mapping=keyword_mapping)
+def load_env(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')):
+    """Read KEY=VALUE lines from .env into the environment (no extra package needed)."""
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                if '=' in line and not line.lstrip().startswith('#'):
+                    key, value = line.strip().split('=', 1)
+                    os.environ.setdefault(key.strip(), value.strip())
 
-# Drop rows where AutoResult is 'None'
-new_df = new_df[new_df['AutoResult'] != 'None']
 
-# Save the updated DataFrame to a new Excel file
-output_file_path = r"excel_file_path_output"
-new_df.to_excel(output_file_path, index=False)
+def normalize_columns(df, prefix=None):
+    """Rename source headers that carry the old system prefix, e.g. <prefix>oareport_info -> oareport_info."""
+    prefix = (prefix if prefix is not None else os.getenv('LEGACY_COLUMN_PREFIX', '')).lower()
+    if not prefix:
+        return df
 
-print("new file has been created")
+    def rename(col):
+        name = str(col)
+        if not name.lower().startswith(prefix):
+            return name
+        rest = name[len(prefix):].lstrip('_')
+        if rest.lower().startswith('code'):
+            return 'account_' + rest.lower()
+        return 'account_id' if rest.lower() == 'id' else rest
+
+    return df.rename(columns=rename)
+
+
+def process_text(row_id, text):
+    """Split one note on '//' into (row_id, part) pairs."""
+    return [(row_id, part.strip()) for part in text.split('//') if part.strip()]
+
+
+def determine_result(row, keyword_mapping):
+    """Result code whose keywords appear most often; 'Error' on a tie, 'None' if nothing matches."""
+    counts = {code: sum(row['oareport_info'].count(k) for k in keywords) for code, keywords in keyword_mapping.items()}
+    best = max(counts.values())
+    winners = [code for code, n in counts.items() if n == best]
+    if best == 0:
+        return 'None'
+    return winners[0] if len(winners) == 1 else 'Error'
+
+
+def pick_file():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    from tkinter import Tk, filedialog
+    Tk().withdraw()
+    path = filedialog.askopenfilename(title='Select the phone report Excel file', filetypes=[('Excel files', '*.xlsx *.xls')])
+    if not path:
+        sys.exit('No file selected.')
+    return path
+
+
+def main():
+    load_env()
+    input_path = pick_file()
+    df = normalize_columns(pd.read_excel(input_path))
+    missing = [c for c in REQUIRED if c not in df.columns]
+    if missing:
+        sys.exit(f'Missing columns {missing}. Set LEGACY_COLUMN_PREFIX in .env if your file uses the old prefix.')
+
+    new_rows = []
+    for _, row in tqdm(df.iterrows(), total=df.shape[0], desc='Processing rows'):
+        for _, text in process_text(row['oareport_debtorsystemfromid'], str(row['oareport_info']).lower()):
+            new_rows.append({c: row[c] for c in REQUIRED} | {'oareport_info': text})
+
+    new_df = pd.DataFrame(new_rows, columns=REQUIRED)
+    new_df['oareport_resultcodefromid'] = new_df['oareport_resultcodefromid'].fillna('NA')
+    new_df['AutoResult'] = new_df.apply(determine_result, axis=1, keyword_mapping=keyword_mapping)
+    new_df = new_df[new_df['AutoResult'] != 'None']
+
+    output_path = sys.argv[2] if len(sys.argv) > 2 else os.path.splitext(input_path)[0] + '_split.xlsx'
+    new_df.to_excel(output_path, index=False)
+    print(f'New file has been created: {output_path}')
+
+
+if __name__ == '__main__':
+    main()
